@@ -109,18 +109,26 @@ fn unzip_file(zip_path: &std::path::Path, dest_dir: &std::path::Path) -> anyhow:
 }
 
 fn build_http_client(tls_insecure: bool) -> Result<reqwest::Client, String> {
+    // Force the rustls TLS backend explicitly. When the whole workspace is
+    // built with `cargo build --release` (as CI does), Cargo unifies features
+    // across crates: the server's reqwest pulls in `default-tls`, which makes
+    // reqwest default to Windows SChannel for every crate — including this
+    // client. SChannel fails the TLS handshake on some client networks with
+    // 0x80090326 (SEC_E_ILLEGAL_MESSAGE), while plain rustls — the backend the
+    // WebSocket command channel already uses successfully — works fine.
+    // `rustls-tls-native-roots` also makes certificate verification use the
+    // system root store, matching what the WebSocket channel and browsers trust.
     let mut builder = reqwest::Client::builder()
+        .use_rustls_tls()
         .danger_accept_invalid_certs(tls_insecure)
+        .http1_only()
         .timeout(Duration::from_secs(3600));
 
     // File-transfer URLs point at our own server and should be reached directly.
     // By default ignore any system proxy / HTTP(S)_PROXY env vars: some client
     // machines have a proxy or HTTPS-inspection agent that intercepts the CONNECT
-    // tunnel and returns a malformed TLS response, which Windows SChannel reports
-    // as 0x80090326 (SEC_E_ILLEGAL_MESSAGE) during the handshake. This is why only
-    // some clients failed while others (direct connections) worked fine.
-    // Environments that genuinely require a proxy can opt back in with
-    // ROAM_USE_SYSTEM_PROXY=1.
+    // tunnel and returns a malformed TLS response. Environments that genuinely
+    // require a proxy can opt back in with ROAM_USE_SYSTEM_PROXY=1.
     let use_system_proxy = std::env::var("ROAM_USE_SYSTEM_PROXY")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
@@ -130,6 +138,16 @@ fn build_http_client(tls_insecure: bool) -> Result<reqwest::Client, String> {
 
     builder
         .build()
+        .map(|client| {
+            // Logged once per transfer so a broken deployment is obvious from the
+            // client log: if the handshake still fails here, the binary is not
+            // the one that forces rustls.
+            info!(
+                "HTTP client ready: TLS backend = rustls (native roots), ALPN = http/1.1, certificate verification = {}",
+                if tls_insecure { "disabled" } else { "enabled" }
+            );
+            client
+        })
         .map_err(|e| format!("Failed to build http client: {}", e))
 }
 
@@ -352,13 +370,13 @@ async fn chunked_download(url: &str, dest_path: &Path, client: &reqwest::Client,
                 .header(reqwest::header::RANGE, &range_header)
                 .send()
                 .await
-                .map_err(|e| format!("Chunk {} download failed: {}", i, e))?;
+                .map_err(|e| format!("Chunk {} download failed: {}", i, describe_error(&e)))?;
 
             if !resp.status().is_success() {
                 return Err::<(usize, PathBuf), String>(format!("Chunk {} download failed with status: {}", i, resp.status()));
             }
 
-            let bytes = resp.bytes().await.map_err(|e| format!("Chunk {} read failed: {}", i, e))?;
+            let bytes = resp.bytes().await.map_err(|e| format!("Chunk {} read failed: {}", i, describe_error(&e)))?;
             tokio::fs::write(&chunk_path, &bytes).await.map_err(|e| format!("Chunk {} write failed: {}", i, e))?;
             if let Some(ref tx) = tx {
                 let _ = tx.try_send(format!("Downloaded chunk {}/{} (bytes {}-{})", i + 1, total_chunks, start, end)).ok();
@@ -411,7 +429,7 @@ async fn single_upload(file_path: &Path, upload_url: &str, client: &reqwest::Cli
     let form = reqwest::multipart::Form::new()
         .part("file", reqwest::multipart::Part::bytes(data).file_name(file_name.clone()));
 
-    let resp = client.post(upload_url).multipart(form).send().await.map_err(|e| format!("Failed to send file: {}", e))?;
+    let resp = client.post(upload_url).multipart(form).send().await.map_err(|e| format!("Failed to send file: {}", describe_error(&e)))?;
 
     if resp.status().is_success() {
         if let Some(ref tx) = progress_tx {
@@ -472,7 +490,7 @@ async fn chunked_upload(file_path: &Path, upload_url: &str, client: &reqwest::Cl
                 .body(chunk_data)
                 .send()
                 .await
-                .map_err(|e| format!("Chunk {} upload failed: {}", i, e))?;
+                .map_err(|e| format!("Chunk {} upload failed: {}", i, describe_error(&e)))?;
 
             if !resp.status().is_success() {
                 return Err::<usize, String>(format!("Chunk {} upload failed with status: {}", i, resp.status()));
@@ -504,7 +522,7 @@ async fn chunked_upload(file_path: &Path, upload_url: &str, client: &reqwest::Cl
         .json(&complete_body)
         .send()
         .await
-        .map_err(|e| format!("Failed to complete chunked upload: {}", e))?;
+        .map_err(|e| format!("Failed to complete chunked upload: {}", describe_error(&e)))?;
 
     if !resp.status().is_success() {
         return Err(format!("Complete chunked upload failed with status: {}", resp.status()));
@@ -1300,5 +1318,24 @@ mod tests {
         let last = recorded.last().unwrap();
         assert!(last.starts_with("GET ") && !last.to_lowercase().contains("range:"),
             "last request should be a plain GET: {}", last);
+    }
+
+    /// Verifies the client we hand to every transfer can actually complete a TLS
+    /// handshake and an HTTP/1.1 exchange over the public internet. This is the
+    /// regression guard for the SChannel bug: if `default-tls` ever creeps back in
+    /// through Cargo feature unification, the platform TLS stack is used instead
+    /// of rustls. Ignored by default because it needs outbound network access —
+    /// run with `cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn https_request_succeeds_with_forced_rustls() {
+        let client = build_http_client(false).expect("client should build");
+        let resp = client
+            .get("https://example.com")
+            .send()
+            .await
+            .map_err(|e| describe_error(&e))
+            .expect("TLS handshake and request should succeed");
+        assert!(resp.status().is_success(), "unexpected status {}", resp.status());
     }
 }

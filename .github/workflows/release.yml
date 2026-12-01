@@ -48,6 +48,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libssl-dev pkg-config
 
+      # Guard against the Cargo feature-unification regression: building the whole
+      # workspace makes reqwest's features the union of every crate's, so a
+      # `default-tls` anywhere (e.g. in the server) silently switches the client
+      # to the platform TLS stack (Windows SChannel), which drops the handshake on
+      # some client networks with 0x80090326 (SEC_E_ILLEGAL_MESSAGE).
+      - name: Verify rustls-only HTTP client
+        shell: bash
+        run: |
+          cargo tree --workspace -e features -i reqwest | tee reqwest-features.txt
+          if grep -q 'reqwest feature "default-tls"' reqwest-features.txt; then
+            echo "::error::reqwest has the default-tls feature enabled; the client would use the platform TLS stack (SChannel on Windows) instead of rustls."
+            exit 1
+          fi
+
       - name: Build
         run: cargo build --release --target ${{ matrix.platform.target }}
 

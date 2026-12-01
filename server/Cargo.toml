@@ -1,6 +1,6 @@
 [package]
 name = "server"
-version = "0.6.3"
+version = "0.6.5"
 edition = "2021"
 
 [dependencies]
@@ -33,7 +33,7 @@ rustls = { version = "0.23", features = ["ring"] }
 axum-server = { version = "0.8.0", features = ["tls-rustls"] }
 rcgen = "0.14.7"
 tracing-appender = "0.2.4"
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 flate2 = "1.0"
 
 [target.'cfg(windows)'.dependencies]
